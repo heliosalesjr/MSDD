@@ -26,6 +26,26 @@ const KEY_COLORS := [
 
 const TIME_LIMIT := 15.0
 
+# --- Pontuação ---
+# O placar antigo era só chaves x 100, e por isso "500" não dizia nada: era o
+# mesmo número em toda vitória, rápida ou sufocada no último décimo. Agora cada
+# coisa que o jogo tem vale pontos, e o TEMPO é quem manda.
+#
+# A sobra de tempo não pode ser lida no fim da partida: achar uma chave recarrega
+# o cronômetro (ver _check_keys_found), então ao vencer sempre restariam 15s. O
+# que mede a corrida de verdade é a sobra de CADA perna — quantos segundos
+# sobravam no instante em que cada chave caiu. É essa soma que pontua, e é por
+# isso que ela domina o placar: cinco pernas de ~15s valem até ~3000 pontos,
+# contra 500 das chaves em si.
+const TIME_POINTS_PER_SECOND := 40
+const CLOCK_POINTS := 75
+const REVEAL_POINTS := 2
+# Bandeirar é a troca mais interessante do jogo: custa segundos (que valem 40
+# cada) pra ganhar 10. Só compensa quando a bandeira evita um clique fatal.
+const FLAG_CORRECT_POINTS := 10
+const FLAG_WRONG_POINTS := -5
+const WIN_BONUS := 1000
+
 # --- Bônus de tempo (relógio) ---
 # O relógio é a válvula de escape da corrida: 5 segundos a mais pra quem abre a
 # casa certa. Ele fica escondido dentro do tile, como as moedas do protótipo 4 —
@@ -88,6 +108,12 @@ var keys_found_flags: Array[bool] = []
 var keys_found_count: int = 0
 var score: int = 0
 
+# Sobra do cronômetro no instante de cada chave, capturada ANTES da recarga.
+# É a matéria-prima do maior termo do placar.
+var key_margins: Array[float] = []
+var clocks_found: int = 0
+var run_elapsed: float = 0.0
+
 var time_remaining: float = 0.0
 var timer_running: bool = false
 
@@ -122,6 +148,8 @@ var danger_overlay: ColorRect
 var end_overlay: Control
 var end_message_label: Label
 var end_subtitle_label: Label
+var end_score_grid: GridContainer
+var end_total_label: Label
 
 func _ready() -> void:
 	_build_grid()
@@ -289,6 +317,14 @@ func _build_end_overlay() -> void:
 	end_overlay.add_child(center)
 
 	var panel := PanelContainer.new()
+	# O painel padrão do Godot é translúcido: com o placar detalhado por cima do
+	# tabuleiro revelado, os tiles atravessavam o texto. Fundo sólido próprio.
+	var panel_style := StyleBoxFlat.new()
+	panel_style.bg_color = Color(0.075, 0.078, 0.110, 0.98)
+	panel_style.set_border_width_all(1)
+	panel_style.border_color = Color(0.961, 0.871, 0.502, 0.35)
+	panel_style.set_corner_radius_all(4)
+	panel.add_theme_stylebox_override("panel", panel_style)
 	center.add_child(panel)
 
 	var margin := MarginContainer.new()
@@ -315,6 +351,36 @@ func _build_end_overlay() -> void:
 	end_subtitle_label.add_theme_font_size_override("font_size", 20)
 	end_subtitle_label.modulate = Color(0.85, 0.85, 0.85)
 	vbox.add_child(end_subtitle_label)
+
+	# O detalhamento é o ponto do placar: sem ele, o total é um número solto —
+	# era exatamente o problema do "500" de antes.
+	end_score_grid = GridContainer.new()
+	end_score_grid.columns = 3
+	end_score_grid.add_theme_constant_override("h_separation", 26)
+	end_score_grid.add_theme_constant_override("v_separation", 9)
+	vbox.add_child(end_score_grid)
+
+	var rule := ColorRect.new()
+	rule.color = Color(1, 1, 1, 0.18)
+	rule.custom_minimum_size = Vector2(0, 1)
+	vbox.add_child(rule)
+
+	var total_row := HBoxContainer.new()
+	total_row.add_theme_constant_override("separation", 26)
+	vbox.add_child(total_row)
+
+	var total_caption := Label.new()
+	total_caption.text = "TOTAL"
+	total_caption.add_theme_font_size_override("font_size", 28)
+	total_caption.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	total_row.add_child(total_caption)
+
+	end_total_label = Label.new()
+	end_total_label.text = "0"
+	end_total_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	end_total_label.add_theme_font_size_override("font_size", 28)
+	end_total_label.add_theme_color_override("font_color", Color(0.961, 0.871, 0.502))
+	total_row.add_child(end_total_label)
 
 	var button_row := HBoxContainer.new()
 	button_row.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -355,6 +421,9 @@ func _reset_run() -> void:
 	for s in key_sprites:
 		s.visible = false
 	score = 0
+	key_margins.clear()
+	clocks_found = 0
+	run_elapsed = 0.0
 	time_remaining = TIME_LIMIT
 	timer_running = false
 	_reset_clocks()
@@ -506,6 +575,7 @@ func _count_adjacent_bombs(cx: int, cy: int) -> int:
 
 func _process(delta: float) -> void:
 	if timer_running and not game_over and not won_run:
+		run_elapsed += delta
 		time_remaining -= delta
 		if time_remaining <= 0.0:
 			time_remaining = 0.0
@@ -631,19 +701,19 @@ func _note_cascade(max_delay: float) -> void:
 	cascade_end_msec = maxi(cascade_end_msec, Tile.cascade_finish_msec(max_delay))
 
 # Deixa a onda em curso assentar antes de cobrir a tela com o overlay.
-func _show_end_after_cascade(main_text: String, subtitle_text: String) -> void:
+func _show_end_after_cascade(main_text: String, card: Dictionary) -> void:
 	var remaining: float = float(cascade_end_msec - Time.get_ticks_msec()) / 1000.0
 	if remaining <= 0.0:
-		_show_end(main_text, subtitle_text)
+		_show_end(main_text, card)
 		return
 	var timer := get_tree().create_timer(remaining)
-	timer.timeout.connect(_on_cascade_settled.bind(run_id, main_text, subtitle_text))
+	timer.timeout.connect(_on_cascade_settled.bind(run_id, main_text, card))
 
-func _on_cascade_settled(expected_run: int, main_text: String, subtitle_text: String) -> void:
+func _on_cascade_settled(expected_run: int, main_text: String, card: Dictionary) -> void:
 	# Um reset durante a espera invalida este fim de partida.
 	if run_id != expected_run:
 		return
-	_show_end(main_text, subtitle_text)
+	_show_end(main_text, card)
 
 func _check_keys_found() -> void:
 	var any_found := false
@@ -656,6 +726,7 @@ func _check_keys_found() -> void:
 		keys_found_flags[i] = true
 		keys_found_count += 1
 		score += KEY_POINTS
+		key_margins.append(time_remaining)
 		_show_key_when_tile_opens(i)
 		any_found = true
 		print("Chave %d/%d encontrada!" % [keys_found_count, KEYS_TO_WIN])
@@ -809,6 +880,7 @@ func _collect_clocks() -> void:
 			continue
 		clock_hidden[i] = false
 		clock_at.erase(cell)
+		clocks_found += 1
 		time_remaining += CLOCK_BONUS_SECONDS
 		clock_flash_until_msec = Time.get_ticks_msec() + int(CLOCK_FLASH_TIME * 1000.0)
 		_schedule_clock_hop(i, t.time_until_open())
@@ -922,19 +994,21 @@ func _timeout() -> void:
 	timer_running = false
 	position = base_position
 	danger_overlay.color.a = 0.0
+	# O placar é fechado aqui, antes da revelação: ela reescreve o state dos
+	# tiles (bombas, bandeiras erradas) e falsearia a contagem.
+	var card := _build_scorecard(false, "O tempo acabou.")
 	_reveal_board_on_loss(last_click_pos)
-	_show_end_after_cascade("GAME OVER", "Tempo esgotado. Score: %d" % score)
-	print("Tempo esgotado! Score final: %d" % score)
+	_show_end_after_cascade("GAME OVER", card)
 
 func _lose(exploded_tile: Tile) -> void:
 	game_over = true
 	timer_running = false
 	position = base_position
 	danger_overlay.color.a = 0.0
+	var card := _build_scorecard(false, "Boom! Você pisou numa bomba.")
 	exploded_tile.show_as_exploded()
 	_reveal_board_on_loss(exploded_tile.grid_pos, exploded_tile)
-	_show_end_after_cascade("GAME OVER", "Boom! Score: %d" % score)
-	print("Boom! Score final: %d" % score)
+	_show_end_after_cascade("GAME OVER", card)
 
 # A revelação final irradia do epicentro em anéis de Chebyshev — aqui não há
 # caminho aberto pra seguir, a onda é geométrica.
@@ -971,13 +1045,123 @@ func _win_run() -> void:
 	timer_running = false
 	position = base_position
 	danger_overlay.color.a = 0.0
-	_show_end_after_cascade("YOU WIN!", "Score final: %d" % score)
-	print("YOU WIN! Score final: %d" % score)
+	var card := _build_scorecard(true, "%d chaves em %0.1fs." % [KEYS_TO_WIN, run_elapsed])
+	_show_end_after_cascade("YOU WIN!", card)
 
-func _show_end(main_text: String, subtitle_text: String) -> void:
+# Fecha o placar da partida. Toda mecânica do jogo entra aqui: as chaves, a
+# sobra de tempo de cada perna, os relógios, o campo aberto e as bandeiras.
+# Devolve as linhas já prontas pra tela, pra que o jogador veja de onde veio
+# cada ponto em vez de um total sem explicação.
+func _build_scorecard(won: bool, subtitle: String) -> Dictionary:
+	var revealed := 0
+	var flags_right := 0
+	var flags_wrong := 0
+	for row in tiles:
+		for t in row:
+			if t.state == Tile.State.REVEALED:
+				revealed += 1
+			elif t.state == Tile.State.FLAGGED:
+				if t.is_bomb:
+					flags_right += 1
+				else:
+					flags_wrong += 1
+
+	var margin_total := 0.0
+	for m in key_margins:
+		margin_total += m
+
+	var rows: Array = []
+	rows.append({
+		"label": "Chaves recuperadas",
+		"detail": "%d × %d" % [keys_found_count, KEY_POINTS],
+		"points": keys_found_count * KEY_POINTS,
+	})
+	# O termo que manda: cada segundo que sobrava quando a chave caiu.
+	rows.append({
+		"label": "Tempo de sobra",
+		"detail": "%0.1fs × %d" % [margin_total, TIME_POINTS_PER_SECOND],
+		"points": int(round(margin_total * TIME_POINTS_PER_SECOND)),
+		"highlight": true,
+	})
+	rows.append({
+		"label": "Relógios achados",
+		"detail": "%d × %d" % [clocks_found, CLOCK_POINTS],
+		"points": clocks_found * CLOCK_POINTS,
+	})
+	rows.append({
+		"label": "Casas abertas",
+		"detail": "%d × %d" % [revealed, REVEAL_POINTS],
+		"points": revealed * REVEAL_POINTS,
+	})
+	# As bandeiras só aparecem se o jogador usou alguma: numa corrida de 15s
+	# muita gente nunca bandeira, e linhas zeradas só poluiriam o placar.
+	if flags_right > 0:
+		rows.append({
+			"label": "Bombas bandeiradas",
+			"detail": "%d × %d" % [flags_right, FLAG_CORRECT_POINTS],
+			"points": flags_right * FLAG_CORRECT_POINTS,
+		})
+	if flags_wrong > 0:
+		rows.append({
+			"label": "Bandeiras erradas",
+			"detail": "%d × %d" % [flags_wrong, FLAG_WRONG_POINTS],
+			"points": flags_wrong * FLAG_WRONG_POINTS,
+		})
+	if won:
+		rows.append({
+			"label": "Bônus de vitória",
+			"detail": "",
+			"points": WIN_BONUS,
+			"highlight": true,
+		})
+
+	var total := 0
+	for r in rows:
+		total += r["points"]
+	# O placar nunca fica negativo: bandeira errada custa pontos, não dívida.
+	total = maxi(total, 0)
+
+	print("Fim de partida — total: %d (tempo de sobra: %0.1fs)" % [total, margin_total])
+	return {"rows": rows, "total": total, "subtitle": subtitle}
+
+func _show_end(main_text: String, card: Dictionary) -> void:
 	end_message_label.text = main_text
-	end_subtitle_label.text = subtitle_text
+	end_subtitle_label.text = card["subtitle"]
+
+	for child in end_score_grid.get_children():
+		child.queue_free()
+	for row in card["rows"]:
+		_add_score_row(row)
+
+	end_total_label.text = str(card["total"])
 	end_overlay.visible = true
+
+func _add_score_row(row: Dictionary) -> void:
+	var points: int = row["points"]
+
+	var label := Label.new()
+	label.text = row["label"]
+	label.add_theme_font_size_override("font_size", 18)
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	end_score_grid.add_child(label)
+
+	var detail := Label.new()
+	detail.text = row["detail"]
+	detail.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	detail.add_theme_font_size_override("font_size", 16)
+	detail.add_theme_color_override("font_color", Color(0.58, 0.60, 0.68))
+	end_score_grid.add_child(detail)
+
+	var value := Label.new()
+	value.text = "%+d" % points if points < 0 else str(points)
+	value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	value.add_theme_font_size_override("font_size", 18)
+	value.custom_minimum_size = Vector2(72, 0)
+	if points < 0:
+		value.add_theme_color_override("font_color", Color(0.878, 0.322, 0.353))
+	elif row.get("highlight", false):
+		value.add_theme_color_override("font_color", Color(0.961, 0.871, 0.502))
+	end_score_grid.add_child(value)
 
 func _on_menu_pressed() -> void:
 	get_tree().change_scene_to_file("res://menu.tscn")
